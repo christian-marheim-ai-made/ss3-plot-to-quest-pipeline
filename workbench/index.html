@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quest Workbench</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>Quest workbench</h1><span id="nav"></span></header>
+<section class="doc">
+  <div class="box"><h2><a href="prose.html">Prose</a></h2><div class="sub">Approve each described scene, have Cydonia write it, judge each take. Approved takes go to the bank; verdicts to the feedback ledger.</div></div>
+  <div class="box"><h2><a href="runner.html">Runner</a></h2><div class="sub">Compile a run into the game's quest files and check them with the quest engine. Until SS3's adapter exists the check is the pipeline's stub, and the page says so.</div></div>
+</section>
+<script type="module">import {nav, $} from "./lib/api.mjs"; $("nav").innerHTML = nav("");</script>
+</body>
+</html>

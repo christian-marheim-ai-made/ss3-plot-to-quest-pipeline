@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prose</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Prose</h1><span id="nav"></span>
+  <select id="run" title="A script run (natural/runs/&lt;quest&gt;/&lt;round&gt;/script-NN)"></select>
+  <span class="spacer"></span>
+  <span id="loom" class="chip">queue …</span>
+  <label class="chip" title="Your go for the GPU, in your words (AGENTS rule 9). Kept in this browser only.">GPU go
+    <input type="text" id="gpu" placeholder="type your go" style="width:180px;padding:1px 6px"></label>
+</header>
+<main>
+  <aside class="rail"><div class="hd">Parts</div><div id="parts"></div></aside>
+  <section class="doc" id="doc"><div class="empty">Pick a run.</div></section>
+</main>
+<script type="module">
+import {get, post, $, esc, store, nav} from "./lib/api.mjs";
+import {scriptRows, convState, takeVerdictProblem, writeProblem, takeNotes, VERDICTS, queueChip, writeLine, jobLanded,
+  pickKey, pickOf, draftOf as draftIn, stepRows, stepState, stepVerdictProblem, canJudge} from "./lib/vm.mjs";
+
+$("nav").innerHTML = nav("prose");
+// part: the selected part ("p2"); pick: a take's verdict and tags being picked; draft: words typed and not saved yet;
+// note: what the Write line must keep saying (a refusal, a start); watching: the job this page waits for.
+const S = {runs: [], run: null, data: null, part: null, status: {}, pick: {}, draft: {}, note: "", watching: null, msg: {}};
+$("gpu").value = store("wb-gpu-go");
+$("gpu").oninput = e => { store("wb-gpu-go", e.target.value); refreshWrite(); };
+
+const hash = () => new URLSearchParams(location.hash.slice(1));
+
+async function loadRuns() {
+  S.runs = (await get("/api/runs")).runs || [];
+  const want = hash().get("run") || store("wb-run") || (S.runs.at(-1) || {}).run;
+  $("run").innerHTML = S.runs.map(r => `<option value="${esc(r.run)}">${esc(r.quest)} · ${esc(r.round)} · ${esc(r.sample)} (${r.conversations})</option>`).join("");
+  $("run").value = want;
+  $("run").onchange = () => { S.part = null; S.note = ""; openRun($("run").value); };
+  if (want) openRun(want);
+}
+
+async function openRun(run) {
+  S.run = run; store("wb-run", run);
+  S.data = await get("/api/run?run=" + encodeURIComponent(run));
+  if (S.data.refused || S.data.error) { $("parts").innerHTML = ""; $("doc").innerHTML = `<div class="warn">${esc(S.data.refused || S.data.error)}</div>`; return; }
+  const ids = S.data.steps.map(s => s.conv);
+  if (!ids.includes(S.part)) S.part = hash().get("part") || hash().get("conv");
+  if (!ids.includes(S.part)) S.part = (S.data.conversations[0] || {}).conv || ids[0];
+  const h = hash(); h.set("run", run); h.delete("conv"); if (S.part) h.set("part", S.part);
+  history.replaceState(null, "", "#" + h);
+  draw();
+}
+
+const conv = () => (S.data?.conversations || []).find(c => c.conv === S.part);
+const step = () => (S.data?.steps || []).find(s => s.conv === S.part);
+const draftOf = (key, saved) => draftIn(S.draft, key, saved);
+
+function partLabel() {
+  const st = S.data.structure || {}, p = (st.steps || []).find(x => x.n === step()?.part);
+  if (st.origin === "S-PLAN") return `S-PLAN's step (the model's plan, before M54): ${p ? p.text : "—"}`;
+  return p ? `the owner's part: ${p.text}` : "";
+}
+
+function draw() {
+  if (!S.data || S.data.refused) return;
+  $("parts").innerHTML = S.data.steps.map(s => {
+    const c = S.data.conversations.find(x => x.conv === s.conv), ss = stepState(s), cs = c ? convState(c) : null;
+    return `<a data-p="${esc(s.conv)}" class="${s.conv === S.part ? "on" : ""}"><span>Part ${s.part} · ${c ? esc(c.speaker) : "no conversation"}</span>
+      <small><span class="chip ${ss.cls}">${esc(ss.text)}</span>${cs ? ` <span class="chip ${cs.cls}">${esc(cs.text)}</span>` : ""}</small></a>`;
+  }).join("") || `<div class="empty" style="padding:8px 14px">No step in this run.</div>`;
+  $("parts").querySelectorAll("a").forEach(a => a.onclick = () => { S.part = a.dataset.p; S.note = ""; openRun(S.run); });
+  const s = step();
+  if (!s) { $("doc").innerHTML = `<div class="empty">This run has no step.</div>`; return; }
+  const c = conv();
+  let h = `<h2>Part ${s.part}${c ? ` · ${esc(c.speaker)} speaks` : " · no conversation"}</h2>
+    <div class="sub">${esc(S.data.quest)} · ${esc(S.data.run)}${partLabel() ? " · " + esc(partLabel()) : ""}</div>
+    ${stepBox(s)}`;
+  h += c ? convBoxes(c, s) : `<div class="empty">No conversation in this part: S-STEP wrote ${s.scene === "" ? "NO SCENE" : "no SCENE line"}.</div>`;
+  $("doc").innerHTML = h;
+  wire(s, c);
+}
+
+function stepBox(s) {
+  const g = s.gate || {}, key = `step|${S.run}|${s.conv}`;
+  return `<h3>0 · The step (its gate)</h3>
+    <div class="box gate"><div class="kv">${stepRows(s).map(r => `<b>${esc(r.label)}</b><span>${esc(r.text)}</span>`).join("")}</div>
+      ${s.refused.map(r => `<div class="warn">the parser refused · ${r.line ? "line " + r.line + ": " : ""}${esc(r.detail)}</div>`).join("")}
+      <details><summary>S-STEP's answer</summary><div class="raw">${esc(s.response)}</div></details>
+      <div class="row">${VERDICTS.map(v => `<button class="v-${v} ${g.verdict === v ? "on" : ""}" data-step="${v}">${v}</button>`).join("")}
+        <input type="text" data-draft="${esc(key)}" id="stepwords" placeholder="your words (needed for change or reject)" value="${esc(draftOf(key, g.words))}" style="flex:1;min-width:220px">
+        <span class="sub" id="stepmsg">${esc(S.msg[key] || (g.when ? `${g.verdict} ${g.when}` : ""))}</span></div></div>`;
+}
+
+function convBoxes(c, s) {
+  const sc = c.scene, g1 = c.gate1 || {}, key = `g1|${S.run}|${c.conv}`;
+  let h = `<h3>1 · The scene, described (gate 1)</h3>
+    <div class="box gate"><div class="kv">
+      <b>status</b><span>${esc(s.status_before)} → <b style="text-transform:none;letter-spacing:0;color:var(--ink)">${esc(s.status_after)}</b></span>
+      <b>talkative</b><span>${esc(sc.talkative)} · words ${esc(sc.words)}</span>
+      <b>conveys</b><span>${sc.conveys.map(esc).join("<br>") || "<i>none</i>"}</span>
+      ${sc.actions.length ? `<b>actions</b><span>${sc.actions.map(esc).join("<br>")}</span>` : ""}
+      <b>answers</b><span>${sc.answers.map((a, i) => `${i + 1} · ${esc(a)}`).join("<br>") || "<i>none</i>"}</span>
+      <b>holds back</b><span>${esc(sc.holds_back) || "<i>nothing</i>"}</span>
+      <b>open</b><span>${esc(sc.open) || "<i>nothing</i>"}</span></div>
+      ${c.scene_refused.map(r => `<div class="warn">the parser refused · ${esc(r.detail)}${r.lines ? ": " + r.lines.map(esc).join(" · ") : ""}</div>`).join("")}
+      <details><summary>the model's text</summary><div class="raw">${esc(c.scene_text)}</div></details>
+      <div class="row">${VERDICTS.map(v => `<button class="v-${v} ${g1.verdict === v ? "on" : ""}" data-g1="${v}">${v}</button>`).join("")}
+        <input type="text" data-draft="${esc(key)}" id="g1words" placeholder="your words (needed for change or reject)" value="${esc(draftOf(key, g1.words))}" style="flex:1;min-width:220px">
+        <span class="sub" id="g1msg">${esc(S.msg[key] || (g1.when ? `${g1.verdict} ${g1.when}` : ""))}</span></div></div>
+    <h3>2 · Write it with Cydonia</h3>
+    <div class="box"><div class="row">
+      <button class="primary" id="write">Write with Cydonia</button><span id="why" class="sub"></span></div>
+      <div class="sub" style="margin-top:6px">The same ask as the round (S-SCENE-WRITE, approved) and the same priors, sent to cydonia-24b through Story Loom's queue, one job at a time. The model swap takes a few minutes the first time.</div></div>
+    <h3>3 · The takes (gate 2)</h3>${c.approved_missing ? `<div class="warn">the approved take ${esc(c.approved_missing)} is gone (its files were removed): approve another take</div>` : ""}<div class="takes">`;
+  for (const t of [...c.takes].reverse()) h += takeBox(c, t);
+  return h + `</div>`;
+}
+
+function takeBox(c, t) {
+  const notes = takeNotes(t), v = (c.verdicts || {})[t.take] || {}, key = pickKey(S.run, c.conv, t.take), pick = pickOf(S.pick, key, v);
+  const bad = t.status && t.status !== "done" && t.status !== "consumed";
+  let h = `<div class="box take"><h4>${esc(t.take)} <span class="chip ${t.model === "mock" ? "chg" : ""}">${esc(t.model)}</span>
+      ${c.approved === t.take ? `<span class="chip ok">in the bank</span>` : ""}${bad ? `<span class="chip bad">${esc(t.status)}</span>` : ""}</h4>
+    ${t.text.trim() ? `<div class="script">${scriptRows(t.parsed).map(row).join("")}</div>` : `<div class="empty">no text</div>`}
+    ${notes.refused.map(r => `<div class="warn">refused · ${esc(r)}</div>`).join("")}${notes.flags.map(f => `<div class="flag">flag · ${esc(f)}</div>`).join("")}
+    <details><summary>raw text</summary><div class="raw">${esc(t.text)}</div></details>`;
+  if (!canJudge(t)) return h + `<div class="sub">Nothing to judge: ${t.error ? "the job failed" : "the answer is empty"}. Write again when the queue is ready.</div></div>`;
+  h += `<div class="row">${VERDICTS.map(x => `<button class="v-${x} ${pick.verdict === x ? "on" : ""}" data-t="${esc(t.take)}" data-v="${x}">${x}</button>`).join("")}</div>
+    <div class="tags" style="margin-top:6px">${S.data.tags.map(g => `<label class="${pick.tags.includes(g) ? "on" : ""}"><input type="checkbox" data-t="${esc(t.take)}" data-tag="${esc(g)}" ${pick.tags.includes(g) ? "checked" : ""} hidden>${esc(g)}</label>`).join("")}</div>
+    <textarea data-draft="${esc("take|" + key)}" data-words="${esc(t.take)}" placeholder="your words">${esc(draftOf("take|" + key, v.words))}</textarea>
+    <div class="row"><button data-save="${esc(t.take)}">Save verdict</button><span class="sub" data-msg="${esc(t.take)}">${esc(S.msg[key] || (v.when ? `saved ${v.verdict} ${v.when}` : ""))}</span></div></div>`;
+  return h;
+}
+
+function row(r) {
+  if (r.kind === "speaker") return `<div class="spk">${esc(r.text)}</div>`;
+  if (r.kind === "say") return `<div class="say">“${esc(r.text)}”</div>`;
+  if (r.kind === "act") return `<div class="act">${esc(r.text)}</div>`;
+  if (r.kind === "macro") return `<span class="mac">${esc(r.text)}</span>`;
+  if (r.kind === "opt") return `<div class="opt"><span class="n">${r.n}</span><span>${esc(r.text)}</span><span class="mac">${esc(r.then)}</span></div>`;
+  return "";
+}
+
+function refreshWrite() {
+  const c = conv(), btn = $("write");
+  if (!c || !btn) return;
+  const why = writeProblem(c, $("gpu").value, S.status.job);
+  btn.disabled = !!why || !!S.watching;
+  $("why").textContent = writeLine(why, S.note);
+}
+
+// a gate's message line: kept in S.msg so a redraw (a tag click, a poll) does not wipe a refusal the owner must read
+function say(key, text, el) { S.msg[key] = text; if (el) { el.textContent = text; el.className = text.startsWith("refused") || text.includes("needs") || text.includes("does not") ? "warn" : "sub"; } }
+
+function wire(s, c) {
+  document.querySelectorAll("[data-draft]").forEach(i => i.oninput = () => { S.draft[i.dataset.draft] = i.value; });
+  const skey = `step|${S.run}|${s.conv}`;
+  document.querySelectorAll("[data-step]").forEach(b => b.onclick = async () => {
+    const words = $("stepwords").value, problem = stepVerdictProblem(b.dataset.step, words, s);
+    if (problem) { say(skey, problem, $("stepmsg")); return; }
+    const r = await post("/api/step-verdict", {run: S.run, conv: s.conv, verdict: b.dataset.step, words});
+    if (r.refused || r.error) { say(skey, "refused: " + (r.refused || r.error), $("stepmsg")); return; }
+    delete S.draft[skey]; say(skey, ""); openRun(S.run);
+  });
+  if (!c) return;
+  refreshWrite();
+  $("write").onclick = async () => {
+    $("write").disabled = true;   // one click, one request (the server refuses a second one anyway)
+    const r = await post("/api/write", {run: S.run, conv: c.conv, gpu_go: $("gpu").value});
+    if (r.refused || r.error) { S.note = "refused: " + (r.refused || r.error); refreshWrite(); return; }
+    S.note = `started ${r.started.take}; it lands below when the queue answers`;
+    S.watching = r.started;
+    poll();
+  };
+  const gkey = `g1|${S.run}|${c.conv}`;
+  document.querySelectorAll("[data-g1]").forEach(b => b.onclick = async () => {
+    const r = await post("/api/scene-verdict", {run: S.run, conv: c.conv, verdict: b.dataset.g1, words: $("g1words").value});
+    if (r.refused || r.error) { say(gkey, "refused: " + (r.refused || r.error), $("g1msg")); return; }
+    delete S.draft[gkey]; say(gkey, ""); openRun(S.run);
+  });
+  const keyOf = t => pickKey(S.run, c.conv, t), saved = t => (c.verdicts || {})[t] || {};
+  document.querySelectorAll("[data-v]").forEach(b => b.onclick = () => {
+    const k = keyOf(b.dataset.t);
+    S.pick[k] = {...pickOf(S.pick, k, saved(b.dataset.t)), verdict: b.dataset.v}; draw();
+  });
+  document.querySelectorAll("[data-tag]").forEach(i => i.onchange = () => {
+    const k = keyOf(i.dataset.t), p = pickOf(S.pick, k, saved(i.dataset.t));
+    S.pick[k] = {...p, tags: i.checked ? [...p.tags, i.dataset.tag] : p.tags.filter(x => x !== i.dataset.tag)}; draw();
+  });
+  document.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => {
+    const t = b.dataset.save, k = keyOf(t), p = pickOf(S.pick, k, saved(t));
+    const take = c.takes.find(x => x.take === t);
+    const msg = document.querySelector(`[data-msg="${CSS.escape(t)}"]`);
+    const problem = takeVerdictProblem(p.verdict, p.tags, take);
+    if (problem) { say(k, problem, msg); return; }
+    const words = document.querySelector(`[data-words="${CSS.escape(t)}"]`).value;
+    const r = await post("/api/take-verdict", {run: S.run, conv: c.conv, take: t, verdict: p.verdict, tags: p.tags, words});
+    if (r.refused || r.error) { say(k, "refused: " + (r.refused || r.error), msg); return; }
+    delete S.pick[k]; delete S.draft["take|" + k]; say(k, ""); openRun(S.run);
+  });
+}
+
+let timer = null;
+async function poll() {
+  S.status = await get("/api/status");
+  const chip = queueChip(S.status);
+  $("loom").className = "chip " + chip.cls; $("loom").textContent = chip.text;
+  const job = S.status.job;
+  if (!S.watching && job) S.watching = job;   // the page was reloaded while a job was in flight
+  clearTimeout(timer); timer = null;
+  if (jobLanded(S.watching, job)) {   // also a job that ended before this first poll (a mock, a write that failed at once)
+    S.watching = null; S.note = "";
+    if (S.run) await openRun(S.run);
+  }
+  if (job) timer = setTimeout(poll, 4000);
+  refreshWrite();
+}
+
+loadRuns(); poll();
+</script>
+</body>
+</html>

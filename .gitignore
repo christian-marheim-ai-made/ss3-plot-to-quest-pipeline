@@ -1,0 +1,21 @@
+# downloads (see docs/INSTALL.md)
+/models/
+/llama/
+
+# a book kept in the app folder (./start.sh with no folder)
+/loom/
+/logs/
+/extractor/stories/
+/extractor/shared/
+/README.txt
+
+__pycache__/
+
+# adapter output for real runs: a build artifact that has lost the pauses - never shipped (KICKOFF Q7)
+/build/
+
+# Generated quest files and local review data
+/natural/runs/
+/natural/out/
+/natural/bank/
+/natural/ledgers/

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runner</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Runner</h1><span id="nav"></span>
+  <select id="run" title="A script run"></select>
+  <span class="spacer"></span><span id="verdict" class="chip">not checked yet</span>
+</header>
+<section class="doc" id="doc"><div class="empty">Pick a run.</div></section>
+<script type="module">
+import {get, post, $, esc, store, nav} from "./lib/api.mjs";
+import {verdictHeading} from "./lib/vm.mjs";
+
+$("nav").innerHTML = nav("runner");
+const S = {run: null, data: null, ev: null, last: null};
+// an effect as `Name(arg: value, ...)`: the stub's and the adapter's shape ({name|effect, args|values}), or a
+// `quest_src_v0` effect object ({Name: {args}}) as an outcome's consequences carry it
+const effs = list => (list || []).map(e => {
+  const name = e.name ?? e.effect ?? Object.keys(e)[0];
+  const args = e.args ?? e.values ?? (e.name || e.effect ? {} : Object.values(e)[0]) ?? {};
+  return `${esc(name)}(${esc(Object.entries(args).filter(([k]) => k !== "required").map(([k, x]) => k + ": " + (typeof x === "object" ? JSON.stringify(x) : x)).join(", "))})`;
+});
+
+async function loadRuns() {
+  const runs = (await get("/api/runs")).runs || [];
+  const want = new URLSearchParams(location.hash.slice(1)).get("run") || store("wb-run") || (runs.at(-1) || {}).run;
+  $("run").innerHTML = runs.map(r => `<option value="${esc(r.run)}">${esc(r.quest)} · ${esc(r.round)} · ${esc(r.sample)}</option>`).join("");
+  $("run").value = want;
+  $("run").onchange = () => open($("run").value);
+  if (want) open(want);
+}
+
+async function open(run) {
+  S.run = run; store("wb-run", run); S.last = null;
+  history.replaceState(null, "", "#run=" + encodeURIComponent(run));
+  [S.data, S.ev] = await Promise.all([get("/api/run?run=" + encodeURIComponent(run)), get("/api/evidence?run=" + encodeURIComponent(run))]);
+  draw();
+}
+
+function toolLines(tool) {
+  if (!tool) return "";
+  const lines = (tool.stdout + "\n" + tool.stderr).split("\n").filter(x => x.trim());
+  const refused = lines.filter(l => l.startsWith("REFUSED"));
+  const last = lines.filter(l => !l.startsWith("FLAG") && !l.startsWith("REFUSED") && !l.startsWith("{")).slice(-2);
+  return `<div class="box ${tool.exit ? "gate" : ""}"><div class="sub">${esc(tool.command)} · exit ${tool.exit}</div>
+    ${refused.map(l => `<div class="warn">${esc(l)}</div>`).join("")}${last.map(l => `<div>${esc(l)}</div>`).join("")}</div>`;
+}
+
+function draw() {
+  if (S.data.refused) { $("doc").innerHTML = `<div class="warn">${esc(S.data.refused)}</div>`; return; }
+  const convs = S.data.conversations, approved = convs.filter(c => c.approved).length;
+  const steps = S.data.steps, stepsOk = steps.filter(s => (s.gate || {}).verdict === "approve").length;
+  const rep = S.ev.report, v = S.ev.verdict, vh = verdictHeading(v);
+  $("verdict").className = "chip " + vh.cls; $("verdict").textContent = vh.text;
+  let h = `<h2>${esc(S.data.quest_key)} · ${esc(S.data.run)}</h2>
+    <div class="row"><span class="chip ${stepsOk === steps.length && steps.length ? "ok" : "chg"}">steps approved ${stepsOk} / ${steps.length}</span>
+      <span class="chip ${approved === convs.length && convs.length ? "ok" : "chg"}">conversations approved ${approved} / ${convs.length}</span>
+      <span class="chip ${rep ? (rep.play_only ? "chg" : "ok") : ""}">${rep ? (rep.play_only ? "compiled for play only" : "compiled") : "not compiled"}</span>
+      <span class="chip ${vh.cls}">${esc(vh.text)}</span>
+      <a class="sub" href="prose.html#run=${encodeURIComponent(S.run)}">open in Prose</a></div>
+    <h3>1 · Compile: the run → the game's files</h3>
+    <div class="box"><div class="row"><button class="primary" id="compile">Compile</button><button id="compilePlay">Compile for play only</button>
+      <span class="sub">Compile refuses while a step is not approved, a described scene is not approved, a conversation has no approved take, or an item has no game id. Play only compiles what is there, flags each open gate, and marks the files.</span></div></div>
+    ${S.last && S.last.kind === "compile" ? toolLines(S.last.tool) : ""}`;
+  if (rep) {
+    h += S.ev.player
+      ? `<div class="box"><div class="row"><a class="primary" id="play" href="${esc(S.ev.player.url)}" target="_blank" rel="noopener">▶ Play it as a player</a>
+          <span class="sub">the quest book, the conversations and what you receive, in the quest's own words (the quest editor, :8767); the mechanics stay behind the scenes (press B there)</span></div></div>`
+      : S.last && S.last.bake && S.last.bake.exit
+        ? `<div class="box"><div class="warn">The player's view could not be built (the quest editor's bake failed):</div>${toolLines(S.last.bake)}</div>`
+        : `<div class="box"><div class="sub">The player's view appears here after a compile (it re-bakes the quest editor).</div></div>`;
+    h += `<div class="box"><div class="kv"><b>out</b><span class="mono" style="font:12px var(--mono)">${esc(S.ev.out)}</span>
+        <b>stages</b><span>${rep.stages.map(esc).join(" → ")}</span><b>outcomes</b><span>${rep.outcomes.map(esc).join(", ")}</span>
+        <b>trees</b><span>${rep.trees.map(esc).join(", ")}</span><b>texts</b><span>${rep.texts}</span></div>
+      <h3>What the compiler could not say in the game's words (${rep.flags.length})</h3>
+      ${rep.flags.map(f => `<div class="flag">· ${esc(f)}</div>`).join("") || `<div class="sub">nothing</div>`}</div>`;
+  }
+  h += `<h3>2 · The engine's verdict</h3>
+    <div class="box"><div class="row"><button class="primary" id="engine" ${rep ? "" : "disabled"}>Check with the engine</button>
+      <span class="sub">${rep ? "Builds the compiled quest and plays every way to its end." : "Compile first."}</span></div>
+      ${v && v.note ? `<div class="warn" style="margin-top:8px">${esc(v.note)}</div>` : ""}</div>
+    ${S.last && S.last.kind === "engine" ? toolLines(S.last.tool) : ""}`;
+  if (v) {
+    const rp = (v.adapter || {}).replay;
+    h += `<div class="box"><div class="row"><span class="chip ${vh.cls}">${esc(vh.text)}</span><span class="sub">${esc(v.when)} · build exit ${v.build.exit}${v.build.seal ? " · seal " + esc(v.build.seal.slice(0, 12)) : ""}${v.adapter && v.adapter.ss3 ? " · SS3 " + esc(v.adapter.ss3) : ""}</span>
+        ${rp ? `<span class="chip ${rp.traces && rp.agree === rp.traces ? "ok" : "bad"}" title="the adapter's own proof (AD-7): SS3's golden traces folded again and compared field by field">adapter proof: ${rp.agree} / ${rp.traces} golden traces agree</span>` : ""}</div>
+      ${rp && rp.disagree && rp.disagree.length ? `<div class="warn">${rp.disagree.map(d => esc(`${d.quest} ${d.trace}: ${d.first_diff || "differs"}`)).join("<br>")}</div>` : ""}
+      ${v.start && v.start.length ? `<h3>Who may start it (the game's start rule)</h3>
+        ${v.start.map(s => `<div class="row"><b>${esc(s.sheet)}</b><span class="chip ${s.may ? "ok" : "bad"}">${s.may ? "may start" : "may not start"}</span>
+          <span class="sub">${s.gates ? s.gates + " start gate(s)" : "the quest has no start gate"}${(s.because || []).length ? " · " + esc(s.because.map(b => JSON.stringify(b)).join(" · ")) : ""}</span></div>`).join("")}` : ""}
+      <h3>The builder (${v.build.diags.length})</h3>
+      ${v.build.diags.length ? `<div class="tw"><table class="t"><tr><th>sev</th><th>stage</th><th>rule</th><th>field</th><th>message</th></tr>
+        ${v.build.diags.map(d => `<tr><td>${esc(d.sev)}</td><td>${esc(d.stage)}</td><td>${esc(d.rule)}</td><td class="mono">${esc(d.field)}</td><td>${esc(d.msg)}</td></tr>`).join("")}</table></div>` : `<div class="sub">no diagnostics</div>`}
+      <h3>Every way played (${v.folds.length})</h3>
+      ${v.folds.map(f => `<div class="box"><div class="row"><b>${esc(f.path)}</b><span class="chip ${f.reached ? "ok" : "bad"}">${f.reached ? "reaches" : "does not reach"} ${esc(f.expect)}</span></div>
+        <div class="tw"><table class="t" style="margin-top:6px"><tr><th>#</th><th>fact</th><th>result</th><th>stage after</th><th>outcome</th></tr>
+        ${f.steps.map((s, i) => `<tr><td>${i + 1}</td><td>${esc(s.kind)}</td><td>${esc(s.res)}</td><td>${esc(s.stage ?? "—")}</td><td>${esc(s.outcome ?? "")}</td></tr>`).join("")}</table></div>
+        ${f.door_refused ? `<div class="sub" style="margin-top:6px">the game's run door refused the trace: ${esc(f.door_refused.why || JSON.stringify(f.door_refused))}</div>` : ""}
+        <div class="sub" style="margin-top:6px">effects asked: ${effs(f.final.outbox).join(" · ") || "none"}</div>
+        <div class="sub">the game pays: ${effs(f.pays || f.final.pays).join(" · ") || "nothing"}</div>
+        ${(f.recorded_unpaid || f.final.recorded_unpaid || []).length ? `<div class="sub">recorded, NOT paid by the game today (an outcome's consequences): ${effs(f.recorded_unpaid || f.final.recorded_unpaid).join(" · ")}</div>` : ""}
+        ${f.live ? `<div class="row" style="margin-top:6px"><span class="chip ${f.live.reached ? "ok" : "bad"}" title="the same trace through quest_manager's QuestService, the door the server runs; only the zone is simulated">live door: ${f.live.reached ? "reaches" : "does not reach"} ${esc(f.expect)}</span>
+            <span class="sub">${f.live.agrees ? "same end and same pay as the fold" : `differs from the fold: ends ${esc(f.live.outcome ?? "—")} at stage ${esc(f.live.stage ?? "—")}, pays ${effs(f.live.pays).join(" · ") || "nothing"}`}</span></div>
+          ${f.live.differs.map(d => `<div class="sub">the server answered ${effs([d]).join("")} with <b>${esc(d.live)}</b> (the fold's world said ${esc(d.fold)})${d.note ? ": " + esc(d.note) : ""}</div>`).join("")}` : ""}</div>`).join("")}
+      ${v.not_in_game && v.not_in_game.length ? `<div class="sub">Not in the game yet: ${[...new Map(v.not_in_game.map(x => [x.what, x])).values()].map(x => esc(x.what + (x.why ? " (" + x.why + ")" : ""))).join(" · ")}</div>` : ""}
+      ${v.not_asked && v.not_asked.length ? `<div class="sub">Not asked of the game yet: ${v.not_asked.map(x => esc(`${x.what} - ${x.why}`)).join(" · ")}</div>` : ""}
+      ${v.missing && v.missing.length ? `<div class="sub">Not checked by the game until SS3's adapter exists: ${v.missing.map(esc).join(", ")} (docs/NEEDS-quest-engine-adapter.md)</div>` : ""}</div>`;
+  }
+  $("doc").innerHTML = h;
+  $("compile").onclick = () => act("compile", {play_only: false});
+  $("compilePlay").onclick = () => act("compile", {play_only: true});
+  $("engine").onclick = () => act("engine", {});
+}
+
+async function act(kind, extra) {
+  document.querySelectorAll("button").forEach(b => b.disabled = true);
+  const r = await post("/api/" + kind, {run: S.run, ...extra});
+  S.last = {kind, tool: r.tool || {command: kind, exit: 2, stdout: "", stderr: "REFUSED: " + (r.refused || r.error || "no answer")},
+            bake: r.player_bake || null};
+  S.ev = await get("/api/evidence?run=" + encodeURIComponent(S.run));
+  draw();
+}
+
+loadRuns();
+</script>
+</body>
+</html>
